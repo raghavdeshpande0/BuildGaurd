@@ -1,79 +1,77 @@
-# ADR 001: Foundational Architecture — Go Modular Monolith, Transactional Admission & CI-Aware Circuit Breaking
+# ADR 001: Foundational Architecture — Single-Flight Modular Monolith, Lease-Safe Outbox & Conservative CI Admission Control
 
-- **Status**: Proposed (Phase 1 High-Level Design Baseline)
+- **Status**: Accepted *(Decision 1 persistence engine amended for MVP by [ADR 002](./002-sqlite-single-instance-persistence.md))*
 - **Date**: 2026-12-19
 - **Deciders**: BuildGuard Architecture Team
 
 ---
 
-## 1. Context and Problem Statement
+## 1. Context and Problem Forces
 
-BuildGuard acts as an external stateful CI/CD admission controller between GitHub and Codemagic to prevent repeated failed builds and runaway pay-as-you-go resource consumption (as exemplified by [Codemagic Discussion #3541](https://github.com/orgs/codemagic-ci-cd/discussions/3541)).
+BuildGuard is an external stateful CI/CD admission controller positioned between GitHub and Codemagic to prevent repeated build-failure loops and runaway resource consumption (motivated by [Codemagic Discussion #3541](https://github.com/orgs/codemagic-ci-cd/discussions/3541)).
 
-Our architecture must satisfy four strict forces simultaneously:
-1. **Coupled Transactional Safety Invariants**: Every incoming Git event must atomically check delivery idempotency, evaluate/lock circuit breaker state (including `HALF_OPEN` single-probe exclusivity), reserve pessimistic build-minute quota, and schedule external dispatch. A race condition or crash-recovery bug directly triggers duplicate paid macOS VMs (\$0.095–\$0.114/min).
-2. **External API Constraints (Verified against Codemagic OpenAPI v3.0)**:
-   - `POST /api/v3/apps/{app_id}/builds` accepts only `branch` or `tag` (no `commit` SHA).
-   - Codemagic has no platform-level outgoing completion webhooks and caps API tokens at **5,000 requests/hour**.
-   - `GET /api/v3/builds/{build_id}` can transiently return `404` immediately after `202 Accepted`, and step logs are capped at a 64 KiB tail.
-3. **Fail-Closed Cost Mandate**: System faults must never trigger unauthorized or unrecorded billable builds.
-4. **Target Operator Simplicity**: Primary adopters (indie developers and small-to-midsize mobile teams) need a low-overhead self-hosted deployment that does not cost more to run than the CI spend it saves.
+Our design must satisfy five interacting constraints verified against official documentation and architectural review:
+
+1. **Branch-Only, Non-Idempotent Build Creation (`[VERIFIED FACT]`)**: Codemagic's `POST /api/v3/apps/{app_id}/builds` accepts `branch` (or `tag`), **not** a commit SHA, and exposes no client idempotency-key parameter. Concurrent dispatches on the same branch both build `HEAD` and defeat failure-count thresholds, while blind retries after network timeouts risk double-starting paid macOS VMs.
+2. **Absence of Invoice APIs or Trigger-Source Fields (`[VERIFIED FACT]`)**: Codemagic's OpenAPI v3 exposes build timestamps (`started_at`, `finished_at`), `status`, and `instance_type`, but **no** per-build billed dollars, **no** `trigger_source` field (unlike in-VM `CM_TRIGGER_SOURCE`), and **no** personal-account `/builds` list endpoint.
+3. **Polling Under Rate Limits (`[VERIFIED FACT]`)**: Codemagic has no platform-level outgoing completion webhooks, caps tokens at **5,000 requests/hour**, can return transient `404`s right after `202 Accepted`, and caps step log reads at the trailing **64 KiB**.
+4. **Fail-Closed Cost Mandate**: Internal database faults, stale webhooks, or worker crashes must never trigger unauthorized or duplicate billable builds.
+5. **Zero-Cost Operator & Reviewer Simplicity**: Must be developable, testable, and demonstrable locally at zero cost with minimal moving parts.
 
 ---
 
-## 2. Key Architectural Decisions
+## 2. Architectural Decisions
 
-### Decision 1: Modular Monolith in Go Backed by a Single PostgreSQL Store
-We will build BuildGuard as a **single statically compiled Go modular monolith** using **PostgreSQL** as the sole persistence, locking, and background work-queue engine (via `SELECT ... FOR UPDATE` and `FOR UPDATE SKIP LOCKED`), with strict internal package boundaries (`webhook`, `routing`, `admission`, `circuit`, `usage`, `outbox`, `monitor`, `fingerprint`, `admin`).
+### Decision 1: Go Modular Monolith with ACID Relational Storage *(Amended by [ADR 002](./002-sqlite-single-instance-persistence.md))*
+BuildGuard is structured as a **single statically compiled Go modular monolith** separated into public webhook ingress (`:8080`) and internal RBAC-authenticated admin/metrics (`:9090`) listeners, backed by a single ACID relational database behind `internal/store.Repository`.
+- *Phase 2 Amendment ([ADR 002](./002-sqlite-single-instance-persistence.md))*: For the single-instance MVP, **embedded SQLite 3 (WAL mode, `BEGIN IMMEDIATE`, partial unique indexes)** replaces an external PostgreSQL daemon to eliminate setup and hosting friction, while preserving `internal/store.Repository` for future multi-replica PostgreSQL deployments.
 
-### Decision 2: Fail-Closed Admission + Transactional Outbox with Claim-Tag-Reconcile Dispatch
-- Webhook handlers execute only HMAC verification, normalization, and a single fast PostgreSQL transaction (< 50 ms), enqueueing external Codemagic/GitHub HTTP calls into `outbox_jobs`. If PostgreSQL is unreachable, BuildGuard returns `503` and **fails closed** (zero builds triggered).
-- To eliminate the dual-write crash hazard around `POST /api/v3/apps/{app_id}/builds`, the outbox worker marks `build_records.lifecycle_state = 'DISPATCH_IN_FLIGHT'` *before* calling Codemagic and attaches `"labels": ["managed-by:buildguard", "bg-intent:<build_record_uuid>"]`. Post-crash recovery reconciles in-flight dispatches by querying `GET /api/v3/teams/{team_id}/builds?label=bg-intent:<uuid>` (or marking personal-account records `DISPATCH_UNCERTAIN` for operator check) rather than blindly retrying `POST`.
+### Decision 2: Default Single-Flight Admission per `(workflow, branch)` with Coalescing & Pre-Dispatch Re-evaluation
+- At most **one** active build (`DISPATCH_PENDING`, `DISPATCH_IN_FLIGHT`, `RUNNING`, `DISPATCH_UNCERTAIN`) and at most **one** `COALESCED_PENDING` candidate may exist per `(workflow_key, ref_key)`, enforced by database partial unique indexes.
+- While a build is active, burst pushes replace the single `COALESCED_PENDING` slot without reserving additional budget or calling the build provider.
+- When the active build terminates, the coalesced candidate undergoes **full policy re-evaluation inside a fresh ACID transaction** immediately before dispatch—guaranteeing sequential failure-threshold enforcement ($N$ identical fingerprints / $M$ consecutive failures).
 
-### Decision 3: Persistent, Commit-Aware, Dual-Threshold CI Circuit Breaker
-Instead of an in-memory timer-only RPC circuit breaker, BuildGuard persists per-`(workflow_route_id, scope_ref_key)` breakers in PostgreSQL with:
-- **Dual Trip Conditions**: Trips on either $N$ consecutive identical normalized error fingerprints (fast detection of deterministic bugs) or $M$ consecutive failures of any kind (guaranteed fallback when logs vary or exceed 64 KiB).
-- **Dual-Gate `HALF_OPEN` Entry**: Requires **both** exponential cooldown expiry (`now >= cooldown_until`) **and** a new commit SHA (`head_sha != last_failed_commit_sha`), unless explicitly overridden via Admin API.
-- **Single-Flight Probe Lock**: `active_probe_build_id` ensures at most one build runs in `HALF_OPEN` while concurrent pushes on that branch are blocked.
+### Decision 3: Conservative `max_build_duration` Reservations Separated from Estimated Billable Usage & Compute Utilization
+- We **do not guarantee invoice-level spending caps**.
+- Active builds reserve `max_reservation_minutes` ($\ge$ workflow `max_build_duration`, default 60m) anchored to the reservation's UTC `DAILY` and `MONTHLY` period keys so cross-midnight/month completions never drift counters negative.
+- Upon termination, BuildGuard tracks **raw compute utilization** (`finished_at - started_at` across all started VMs) separately from **estimated billable minutes** (`0` for unstarted, `timeout`, and verified Codemagic service errors; conservative `ceil(seconds / 60)` otherwise).
 
-### Decision 4: Two-Phase Pessimistic Build-Minute Reservation
-Admission checks reserve estimated build minutes (`reserved_minutes`) atomically at admission time and reconcile them against actual runtime (`ceil((finished_at - started_at) / 60s)`, with `0` billable minutes for `timeout` or unstarted builds per verified Codemagic billing rules) upon build completion.
+### Decision 4: Lease-Managed Outbox, `DISPATCH_UNCERTAIN` Halt State & Idempotent Finalization
+- `dispatch_jobs` workers hold time-bounded `leased_until` leases.
+- Before calling `BuildProvider.StartBuild`, the worker commits `DISPATCH_IN_FLIGHT` and tags the request with `labels: ["managed-by:buildguard", "bg:<id>"]`.
+- Any ambiguous HTTP response (`5xx`, timeout, connection reset) or expired lease while `DISPATCH_IN_FLIGHT` transitions the record to **`DISPATCH_UNCERTAIN`**—**never blindly retrying `StartBuild`** and **retaining both the single-flight lock and the `max_reservation_minutes` reservation** until reconciled via Team `GET /api/v3/teams/{team_id}/builds?label=...` or explicit operator resolution.
+- Terminal finalization is strictly idempotent via `WHERE id = ? AND finalized = 0` inside the atomic finalization transaction.
 
-### Decision 5: Authoritative Adaptive Polling with Optional Zero-Trust Callback Hints
-An adaptive background poller (`15s → 30s → 60s`, dynamically paced by Codemagic's `ratelimit-remaining` header and tolerant of post-`202` transient `404`s) serves as the authoritative lifecycle driver—ensuring `canceled` and `timeout` builds always resolve even when `publishing.scripts` do not execute. Optional `POST /webhooks/codemagic` callbacks act purely as zero-trust hints that schedule an immediate verification poll.
+### Decision 5: Commit-Aware Circuit Breaker with Explicit 6-Way Outcome Classification
+- Breakers isolate per `(workflow_key, ref_key)` and differentiate `finished`, `canceled` (neutral), `skipped` (neutral—never closes an `OPEN`/`HALF_OPEN` circuit), `timed_out` (0 billable minutes, configurable slot-protection failure count), `infrastructure-failed` (separate short-cooldown counter; conservative `application-failed` default when ambiguous), and `application-failed` (ephemeral 64 KiB log normalization + SHA-256 fingerprint).
+- `OPEN` → `HALF_OPEN` requires **both** exponential cooldown expiry and a new commit SHA (`!= last_failed_commit_sha`), unless explicitly forced by an authenticated `operator`.
+
+### Decision 6: Stale-Push Filtering, Commit-Drift Reconciliation & Monotonic GitHub Statuses
+- Tracked `latest_seen_commit_sha` / timestamps reject out-of-order stale pushes (supplemented by optional `GET /repos/{owner}/{repo}/commits/heads/{branch}` verification when `Contents: Read-only` PAT scope is granted).
+- Post-fetch `Build.commit.hash` is reconciled against `expected_commit_sha`, and all GitHub Commit Status calls carry a monotonic `status_seq` per `repo:sha:context` so delayed `pending` retries never clobber final `success`/`failure`/`error` states.
+
+### Decision 7: Pluggable Mock/Live Provider, Ephemeral Log Privacy & Focused Push-Only MVP
+- External execution abstracts behind `BuildProvider` with a default zero-cost `MockBuildProvider` and an opt-in safety-gated `CodemagicHTTPProvider`.
+- Raw 64 KiB logs are never persisted; optional secret-scrubbed excerpts (`<= 1 KiB`) auto-expire after 14 days.
+- Dry-run supports both pre-cutover `observe_only` and post-cutover `shadow_dispatch` modes.
 
 ---
 
 ## 3. Alternatives Considered and Rejected
 
-| Alternative | Why It Was Rejected |
+| Alternative | Why Rejected |
 | :--- | :--- |
-| **Microservices + Kafka/RabbitMQ + Redis** | Splitting Circuit Breaker, Quota Ledger, and Dispatcher across network boundaries breaks single-transaction ACID admission, requiring distributed locks/sagas to prevent TOCTOU double-builds, while imposing prohibitive DevOps overhead for a ~1–50 RPM control plane. |
-| **Stateless Serverless Functions (AWS Lambda / Cloud Run + DynamoDB)** | Adaptive polling of 15–60 minute mobile builds fits poorly with ephemeral request-scoped functions (requiring Step Functions/EventBridge cron choreography), and multi-entity atomic lock ordering (breaker + daily counter + monthly counter + outbox) is cleaner and more portable in relational PostgreSQL. |
-| **SQLite Instead of PostgreSQL** | SQLite simplifies single-container demos, but coarse writer locking and local-disk affinity prevent safe multi-replica high-availability (`FOR UPDATE SKIP LOCKED`) in production Kubernetes/cloud deployments. |
-| **In-Memory Circuit Breakers (`sony/gobreaker`)** | CI failure loops span hours or days (8 days in Discussion `#3541`). Any container deploy or restart would wipe in-memory state and reset budgets/breakers to `CLOSED`, resuming billable failure loops. |
-| **Relying Solely on Codemagic `publishing.scripts` Callbacks** | Requires modifying every user's `codemagic.yaml` and **leaves `canceled` and `timeout` builds permanently leaked** (holding quota reservations and `HALF_OPEN` locks forever) because Codemagic does not execute `post-publish` scripts on cancellation or timeout. |
+| **Concurrent Multi-Flight Builds per Branch** | Allows burst pushes while `CLOSED` to start $K > N$ failing VMs concurrently (violating failure threshold expectations) and races multiple Codemagic VMs against the same mutable branch `HEAD`. |
+| **Median / p75 Optimistic Budget Reservations** | A build running up to `max_build_duration` (e.g., 60m) after reserving only a 15m p75 estimate can overrun remaining monthly budget by 45 minutes. Conservative `max_build_duration` reservations bound worst-case overrun. |
+| **Automatic Outbox Retries on `POST .../builds` Timeouts** | Because Codemagic `POST /api/v3/apps/{app_id}/builds` lacks an idempotency key, retrying an ambiguous `504`/timeout risks spawning duplicate billable VMs. Halting in `DISPATCH_UNCERTAIN` with retained reservations fails closed. |
+| **Microservices + Distributed Message Broker + Redis** | Breaks single-transaction ACID coupling across single-flight partial unique indexes, `circuit_breakers`, `usage_counters`, and `dispatch_jobs`, adding operational complexity disproportionate to webhook request rates. |
+| **Persisting Full 64 KiB Build Logs in Database** | Expands secret-exposure blast radius because CI build logs frequently echo environment diagnostics or tokens; ephemeral in-memory hashing achieves identical fingerprinting with minimal data liability. |
 
 ---
 
-## 4. Consequences
+## 4. Consequences and Trade-Offs
 
-### Positive
-- **Strong Billing Safety**: Single-DB row-locked admission + Claim-Tag-Reconcile dispatch prevents concurrent push storms or process crashes from overrunning budgets or double-starting builds.
-- **Zero Repo Intrusion Required**: Target repositories only omit `triggering:` in `codemagic.yaml` and point GitHub webhooks to BuildGuard—no custom build scripts are required for admission, fingerprinting, or completion tracking.
-- **Simple Operations & Easy HA Path**: Deploys as one Go binary + Postgres via Docker Compose, yet scales horizontally to multiple active replicas using PostgreSQL `SKIP LOCKED` leases.
-
-### Negative / Trade-Offs
-- **PostgreSQL Availability Coupling**: Because BuildGuard fails closed when PostgreSQL is down, webhook deliveries during DB downtime return `503` and defer builds until DB recovery + webhook redelivery (accepted intentionally over risking unguarded billable builds).
-- **Branch-HEAD Race Window**: Because Codemagic's v3 API triggers by `branch`/`tag` rather than commit SHA, rapid pushes without opt-in YAML SHA checkout rely on `cancel_superseded` and post-fetch `data.commit.hash` reconciliation.
-
----
-
-## 5. Technical Interview Defense Guide
-
-- **"Why a modular monolith instead of microservices?"**  
-  Because admission control has **high transactional coupling and modest request volume**. Checking idempotency, locking a `HALF_OPEN` single-probe lease, reserving remaining monthly minutes, and enqueueing an outbox job in one 2 ms PostgreSQL transaction eliminates distributed TOCTOU races that would otherwise spin up duplicate paid macOS VMs.
-- **"How do you prevent double-triggering a paid build if your server crashes right after calling Codemagic's POST API?"**  
-  We use a **Claim-Tag-Reconcile** pattern: commit `DISPATCH_IN_FLIGHT` before the HTTP call, tag the Codemagic build with a deterministic `bg-intent:<uuid>` label, and reconcile in-flight records against `GET /api/v3/teams/{team_id}/builds?label=...` on startup (failing closed to `DISPATCH_UNCERTAIN` if unresolvable).
-- **"Why can't you just use a standard 30-second Hystrix circuit breaker?"**  
-  In CI/CD, a single probe costs 15–45 minutes of paid machine time, and compiler errors are deterministic across time. Probing on a timer without checking that a **new commit SHA** arrived (or an operator explicitly forced a probe) just burns money re-compiling broken code.
+- **Deterministic Sequential Thresholds**: Single-flight + pre-dispatch policy re-evaluation ensures a coalesced push never leaks past a breaker that just tripped.
+- **Zero Blind Double-Billing**: `DISPATCH_UNCERTAIN` + retained max-duration reservations + idempotent finalization uphold cost safety across hard process crashes (`SIGKILL`) or proxy `504` timeouts.
+- **Boundary Conservatism Trade-Off**: Reserving `max_build_duration` (e.g., 60m) blocks automated builds once remaining estimated monthly budget falls below 60m, trading tail utilization for overrun protection.
+- **Single-Instance MVP Trade-Off**: SQLite WAL mode restricts the MVP to a single process on local disk ([ADR 002](./002-sqlite-single-instance-persistence.md)), trading immediate active-active clustering for zero-cost 5-minute reproducibility.

@@ -1,95 +1,105 @@
 # BuildGuard — Problem Statement & Project Scope
 
-> **Epistemic Tagging Convention**
-> - **[VERIFIED FACT]**: Directly verified from official Codemagic/GitHub documentation, the Codemagic OpenAPI v3.0 specification, or the original incident report.
-> - **[ASSUMPTION]**: Operational or environmental premise requiring operator adherence.
-> - **[PROPOSED FEATURE]**: Capability introduced by BuildGuard.
+> **Epistemic Classification Legend**
+> - **[VERIFIED FACT]**: Confirmed directly against public official documentation (`https://codemagic.io/api/v3/schema/openapi.json`, Codemagic Docs, GitHub Webhook/REST Docs, or Discussion `#3541`).
+> - **[REQUIRES INTEGRATION VERIFICATION]**: Runtime behavior not fully specified in public schemas that must be validated in an authenticated non-billable/sandbox integration test.
+> - **[ASSUMPTION]**: Operational precondition that must be configured and maintained by the repository/account owner.
+> - **[PROPOSED FEATURE]**: Capability engineered within BuildGuard.
 
 ---
 
 ## 1. Origin: The Codemagic Billing Incident (`discussions/3541`)
 
-BuildGuard is motivated by a documented production failure mode reported in [Codemagic GitHub Discussion #3541](https://github.com/orgs/codemagic-ci-cd/discussions/3541) (**[VERIFIED FACT]**):
+BuildGuard addresses a production cost and reliability failure mode documented in [Codemagic GitHub Discussion #3541](https://github.com/orgs/codemagic-ci-cd/discussions/3541) (**[VERIFIED FACT]**):
 
-- **What Happened**: An engineering team added a `push` trigger to a new Android workflow in `codemagic.yaml` containing a one-line Gradle error. Over **eight days**, every `git push` triggered a `Mac mini M2` build that failed at the exact same line with the exact same error. None of the builds produced artifacts, yet every run consumed billable machine minutes—resulting in an unexpected **\$180** charge notification.
-- **Why Native Skip Filters Did Not Trigger**: The user relied on `when: changeset`, which Codemagic documentation presents as a way to skip unnecessary builds. Codemagic Support confirmed—matching the official documentation ([Starting builds automatically](https://docs.codemagic.io/yaml-running-builds/starting-builds-automatically/))—that **`when: changeset` requires at least one prior successful build on that workflow before any subsequent builds can be skipped** (**[VERIFIED FACT]**). Because the new workflow had never turned green, `changeset` did nothing.
-- **Why Failed Builds Were Billed**: Per official Codemagic billing rules ([Billing](https://docs.codemagic.io/billing/billing/)), *"Builds that time out or fail because of a Codemagic service error will not count towards billing usage. Builds that fail for any other reason will count towards billing usage"* (**[VERIFIED FACT]**).
-- **Missing Platform Guardrails**:
-  1. **No user-configurable spend or minute cap** on pay-as-you-go accounts (**[VERIFIED FACT]**).
-  2. **No automatic circuit breaker** to pause a workflow that fails identically $N$ times in a row (**[VERIFIED FACT]**).
-  3. **No default failure or spend-threshold notifications** unless explicitly wired up per workflow (**[VERIFIED FACT]**).
+- **Incident Summary**: A team configured a `push` trigger on a new Android workflow containing a one-line Gradle error. For **eight consecutive days**, every `git push` triggered a `Mac mini M2` build that failed on the exact same line with the exact same error. Every failed attempt consumed paid machine minutes, resulting in an unexpected **\$180** charge notification.
+- **`when: changeset` Cold-Start Blind Spot**: Codemagic Support confirmed—matching official documentation ([Starting builds automatically](https://docs.codemagic.io/yaml-running-builds/starting-builds-automatically/))—that **`when: changeset` requires at least one prior successful build on that workflow before subsequent builds can be skipped** (**[VERIFIED FACT]**). On a new or never-green workflow, `changeset` provides zero protection.
+- **Billable Failed Builds**: Official Codemagic billing documentation ([Billing](https://docs.codemagic.io/billing/billing/)) states: *"Builds that time out or fail because of a Codemagic service error will not count towards billing usage. Builds that fail for any other reason will count towards billing usage"* (**[VERIFIED FACT]**).
+- **Platform Guardrail Gaps**:
+  1. **No user-configurable spend or build-minute cap** on pay-as-you-go accounts (**[VERIFIED FACT]**).
+  2. **No automatic circuit breaker** to pause a workflow failing consecutively or identically (**[VERIFIED FACT]**).
+  3. **No default failure or usage notifications** unless explicitly configured by the team (**[VERIFIED FACT]**).
 
 ---
 
-## 2. Structural Root Cause: Open-Loop CI/CD Triggering
+## 2. Structural Problem: Open-Loop CI Triggering
 
-Standard repository-to-CI integrations operate as **stateless, open-loop pipelines**:
+Standard Git-to-CI webhook pipelines are **stateless and open-loop**: every branch push independently spawns compute regardless of active builds on that branch, historical build failures, or cumulative monthly machine time.
 
-```text
-git push / PR update ──► Git Webhook ──► Provision Paid Build VM (Unconditional)
-```
+On metered mobile CI/CD runners, open-loop triggering creates three operational hazards:
 
-Neither GitHub webhooks nor Codemagic's native trigger engine evaluate **historical build health** or **cumulative resource consumption** before allocating a VM. On mobile CI/CD infrastructure, this open-loop model carries disproportionate cost and capacity risk:
-
-1. **High Per-Minute Compute Cost** (**[VERIFIED FACT]** — [Codemagic Pricing](https://docs.codemagic.io/billing/pricing/)):
+1. **Direct Metered Overage Exposure** (**[VERIFIED FACT]** — [Codemagic Pricing](https://docs.codemagic.io/billing/pricing/)):
    - Personal accounts receive **250 free minutes/month** only on `macOS (M2)` VMs (resetting on the **1st of each month**; 0 free minutes on Linux/Windows or Team pay-as-you-go plans).
-   - Metered rates are **\$0.095/min** (`macOS M2`), **\$0.114/min** (`macOS M4`), and **\$0.045/min** (`Linux X2` and `Windows`). A 15-minute iOS/Flutter build costs ~\$1.43–\$1.71 per attempt.
-2. **Deterministic Failure Loops**: Broken Gradle/CocoaPods dependencies, compiler errors, or expired code-signing certificates do not self-heal on retry. Running 50 pushes against a broken build pipeline produces zero engineering signal after the first 2–3 identical failures.
-3. **Concurrency Queue Starvation**: Even on Fixed Annual plans with unlimited build minutes (\$3,990–\$5,400/year), teams default to **3 concurrent build slots**, with extra slots costing **\$49/month** (PAYG) or **\$1,500–\$1,800/year** (Annual) (**[VERIFIED FACT]**). A failing loop on an active branch starves healthy PRs and production releases waiting in the queue.
+   - Metered pay-as-you-go rates are **\$0.095/min** (`macOS M2`), **\$0.114/min** (`macOS M4`), and **\$0.045/min** (`Linux X2` and `Windows`).
+2. **Deterministic Failure Amplification**: Compiler, Gradle/Xcode configuration, dependency, and code-signing errors are deterministic—re-running 40 pushes against a broken build script yields zero new diagnostic signal after the first 2–3 identical failures.
+3. **Concurrency Slot Starvation**: Even on Fixed Annual plans with unlimited minutes (\$3,990–\$5,400/year), teams default to **3 concurrent build machines** (extra slots cost **\$49/month** PAYG or **\$1,500–\$1,800/year** Annual) (**[VERIFIED FACT]**). Overlapping or looping failed builds consume scarce compute slots and delay healthy branches.
 
 ---
 
 ## 3. Existing Mechanisms and Their Limitations
 
-| Existing Control | Verified Behavior **[VERIFIED FACT]** | Architectural Limitation |
+| Existing Control | Verified Behavior **[VERIFIED FACT]** | Why It Fails as an Admission Controller |
 | :--- | :--- | :--- |
-| **`when: changeset` (`codemagic.yaml`)** | Skips builds if watched files did not change *since the last successful build*. Always runs if `codemagic.yaml` changed. | **Blind on never-green workflows**; also still starts a build and clones the repository before evaluating `changeset` and marking status `skipped`. Zero awareness of failure history or spend. |
-| **`when: condition` (`codemagic.yaml`)** | Evaluates boolean rules over `env.*` and current webhook `event.*` *after cloning the repository*. | Purely stateless—cannot query prior build failures, error fingerprints, or monthly consumed minutes. |
-| **`[skip ci]` / `[ci skip]`** | Commit message token that skips automatic webhook builds. | Requires manual developer discipline on every commit; fails when developers are unaware a parallel workflow is broken. |
-| **`cancel_previous_builds: true`** | Cancels queued/running webhook builds on the same branch when a newer commit arrives. | Only mitigates overlapping rapid pushes; commits spaced 10–30 minutes apart each execute to failure and incur full charges. |
-| **`max_build_duration` (30–120 min)** | Terminates individual hung builds (`timeout` builds are unbilled). | Stops *single hung builds*, not *hundreds of fast-failing builds* (e.g., a 4-minute Gradle error triggered 45 times/day). |
-| **Custom GitHub Actions Pre-Gate** | Runs a GitHub Action that calls Codemagic REST API. | Consumes paid GitHub Actions runner minutes on private repos, lacks ACID persistent state for race-free quota reservations and `HALF_OPEN` single-probe locks across concurrent branches, and scatters logic across repos. |
+| **Codemagic `when: changeset`** | Skips builds if watched files did not change *since the last successful build*; always runs if `codemagic.yaml` changed. | **Inactive on never-green workflows**; still starts a build and clones sources before terminating as `skipped`; has no memory of failures or cumulative usage. |
+| **Codemagic `when: condition`** | Evaluates boolean expressions over `env.*` and current webhook `event.*` *after cloning the repository*. | Stateless—cannot inspect prior build outcomes, error fingerprints, or cumulative machine minutes. |
+| **`[skip ci]` / `[ci skip]`** | Commit-message directive skipping automatic triggers. | Relies on manual human discipline per commit; ineffective when developers push normally while unaware a workflow is failing. |
+| **`cancel_previous_builds: true`** | Cancels queued/running webhook builds on the same branch when a newer commit arrives. | Only cancels *overlapping* builds; sequential pushes spaced 10–30 minutes apart over days each run to failure and incur full charges. |
+| **`max_build_duration` (30–120 min)** | Terminates a single hung build (`timeout` builds are unbilled). | Bounds *single-build* runtime, not *cumulative* runtime across dozens of fast-failing 4-minute builds. |
+| **Custom GitHub Actions Wrapper** | Runs a GitHub Action workflow to call Codemagic's REST API. | Consumes paid GitHub Actions minutes on private repos and lacks ACID persistent state for single-flight coalescing, conservative reservations, and crash-safe dispatch tracking. |
 
 ---
 
-## 4. Project Objectives
+## 4. Project Objectives & Honest Guarantees
 
-**BuildGuard** transforms CI triggering into a **stateful, closed-loop admission control system** positioned between GitHub and Codemagic (**[PROPOSED FEATURE]**):
+**BuildGuard** acts as an **external, stateful CI/CD admission controller** between GitHub and Codemagic (**[PROPOSED FEATURE]**), runnable locally in zero-cost Mock Mode or connected to Codemagic's REST API v3:
 
-1. **Prevent Repeated Failure Waste**: Automatically detect consecutive and identical build failures per `(workflow, branch/tag)` and trip a **persistent circuit breaker** before provisioning additional Codemagic VMs.
-2. **Enforce Configurable Usage & Cost Budgets**: Track active and finalized build minutes against daily and monthly limits—using **pessimistic in-flight reservations** so concurrent bursts cannot overshoot caps.
-3. **Guarantee Safe, Low-Cost Recovery**: Recover from `OPEN` circuits through a controlled `HALF_OPEN` single-probe state that requires cooldown expiry *and* a new commit SHA (or explicit operator override), preventing thundering-herd retries.
-4. **Deliver Immediate Developer Visibility**: Publish clear, actionable status feedback directly on GitHub commits/PRs (and optional Slack/webhook channels) whenever a build is admitted, superseded, or blocked.
-5. **Fail Closed Against Unintended Billing**: Guarantee that internal faults (such as database unavailability or crash recovery ambiguity) never trigger unauthorized or duplicate billable builds.
+1. **Single-Flight Branch Serialization & Coalescing**: Enforce at most **one active build per `(workflow, branch)`** by default, coalescing burst pushes while a build is active into a single pending candidate and re-evaluating policies immediately before dispatch so failure thresholds are strictly honored sequentially.
+2. **Persistent Failure Containment**: Trip a database-backed circuit breaker per `(workflow, branch)` upon repeated identical error fingerprints or consecutive application failures, and recover safely via a commit-aware `HALF_OPEN` probe after exponential cooldown.
+3. **Estimated Usage Protection (Not Invoice-Level Spend Guarantees)**:
+   - Enforce configurable daily and monthly machine-minute and estimated-USD guardrails using **conservative maximum-duration reservations** (`max_build_duration`) while builds are active.
+   - Track **raw compute utilization** separately from **estimated billable usage**.
+   - *Explicit Non-Guarantee*: Because Codemagic does not expose an external billing/invoice API, sub-minute rounding rules, taxes, credits, or subscription concurrency fees (**[VERIFIED FACT]**), BuildGuard provides **operational usage protection based on conservative estimates**, never a legally or financially exact Stripe invoice cap.
+4. **Ordered Developer Feedback & Safe Adoption**: Publish monotonically ordered GitHub Commit Statuses explaining every admitted, coalesced, or blocked commit, and support **dry-run mode** so teams can validate policies safely before enabling blocking enforcement.
+5. **Fail-Closed Dispatch Integrity & Zero-Cost Reproducibility**: Never blindly retry ambiguous build-creation requests, and provide a deterministic local mock provider + signed webhook simulator so any engineer can verify the solution at zero monetary cost.
 
 ---
 
 ## 5. Target Users and Core Use Cases
 
 ### 5.1 Target Users
-- **Indie Mobile Developers & Bootstrapped Teams**: Operating on Codemagic Personal Free + Overage or Team Pay-As-You-Go plans where an unnoticed failure loop causes direct personal or startup financial harm.
-- **Small-to-Midsize Mobile Engineering Teams (5–50 Engineers)**: Managing multiple Flutter, iOS, Android, React Native, or KMM workflows who need per-branch blast-radius isolation and protection against concurrency-queue starvation.
-- **Platform / DevEx Engineers**: Seeking a lightweight, self-hosted policy engine with REST controls, Prometheus metrics, and an immutable audit trail.
+- **Indie Mobile Developers & Bootstrapped Startups** *(Personal Free + Overage / Team PAYG)*: Seeking automated protection against multi-day failure loops and unexpected overage bills on macOS M2/M4 runners.
+- **Small-to-Midsize Mobile Teams (5–50 Engineers)** *(Team PAYG & Fixed Annual Plans)*: Requiring branch-isolated failure containment and protection against concurrency-slot starvation across active branches.
+- **Platform / DevEx Engineers & Technical Reviewers**: Evaluating practical reliability engineering via self-hosted CI guardrails, structured audit logs, dry-run validation, and reproducible simulation benchmarks.
 
-### 5.2 Core Use Cases
-- **UC-1 — Identical Failure Circuit Trip**: After $N$ (e.g., 3) failures on `feat/checkout` with the same normalized Gradle/Xcode error fingerprint, BuildGuard transitions the branch breaker to `OPEN`, blocks push #4 at zero Codemagic cost, and posts a descriptive GitHub `failure` status on the commit.
-- **UC-2 — Controlled `HALF_OPEN` Single-Probe Recovery**: Once the exponential cooldown elapses and the developer pushes a new fix commit, BuildGuard transitions to `HALF_OPEN` and admits **strictly one** probe build while rejecting concurrent pushes on that branch until the probe resolves (`finished` → `CLOSED`; `failed` → `OPEN` with doubled cooldown).
-- **UC-3 — Tiered Monthly Budget Enforcement**: At 80% of the monthly minute/USD budget, BuildGuard sends a warning alert; at 85%, it blocks automated feature-branch builds while reserving the remaining 15% for `main` and release tags; at 100%, it enforces a hard cap unless explicitly overridden by an admin.
-- **UC-4 — Rapid-Push Superseding**: When multiple pushes hit the same branch in quick succession, BuildGuard coalesces queued dispatches or cancels the superseded Codemagic build via REST API to conserve machine minutes.
-- **UC-5 — Out-of-Band Fix & Operator Override**: When a failure is fixed outside Git (e.g., updating an expired Apple provisioning profile in Codemagic variables), an operator triggers an authenticated probe or breaker reset via BuildGuard's Admin API with full audit logging.
+### 5.2 Core MVP Use Cases
+- **UC-1 — Sequential Single-Flight & Burst Coalescing**: Four rapid pushes (`C1..C4`) arrive on `feat/auth`. `C1` is admitted and dispatched; `C2` and `C3` are coalesced and superseded in BuildGuard's pending slot; when `C1` finishes, `C4` undergoes fresh policy re-evaluation before dispatch (blocking `C4` immediately if `C1` just tripped the breaker).
+- **UC-2 — Identical Failure Circuit Trip**: Three sequential builds on `feat/gradle` fail with the same normalized Gradle error fingerprint. BuildGuard opens the circuit for `(android-ci, branch:feat/gradle)` and blocks subsequent pushes at zero Codemagic cost, posting a GitHub `failure` status.
+- **UC-3 — Controlled `HALF_OPEN` Recovery**: After cooldown expires, a push with a **new commit SHA** transitions the breaker to `HALF_OPEN` and dispatches that single build (`finished` → `CLOSED`; `application-failed` → `OPEN` with doubled cooldown).
+- **UC-4 — Conservative Usage Budget Cutoff**: With 45 estimated billable minutes remaining in a 250-minute monthly budget and a workflow `max_build_duration` of 60 minutes, BuildGuard blocks automated admission because a 60-minute conservative reservation would risk exceeding the monthly budget cap.
+- **UC-5 — Dry-Run Rollout & Outage Recovery**: An operator onboards a workflow in `dry_run` mode to inspect `would_have_blocked` metrics and audit logs before switching to `enforcing`, and uses GitHub webhook redelivery or the Admin manual-trigger API to recover cleanly after maintenance.
 
 ---
 
-## 6. Project Scope and Boundaries
+## 6. Project Scope: MVP vs. Post-MVP Boundaries
 
-### 6.1 In Scope
-- GitHub webhook ingestion (`push` and `pull_request` events), HMAC-SHA256 verification, idempotency, and `[skip ci]` pre-filtering.
-- Persistent per-`(workflow, ref)` circuit breakers, step-log tail error fingerprinting, and pessimistic daily/monthly minute and estimated-cost budgets.
-- Codemagic REST API v3 build triggering, cancellation, adaptive status polling, optional `publishing.scripts` fast-path callback handling, and team-build bypass detection.
-- GitHub Commit Status reporting, Slack/webhook alerting, operator Admin REST API, Prometheus metrics, and Docker Compose self-hosting.
+### 6.1 Focused MVP Scope
+1. **Push-Triggered Branch Workflows**: GitHub `push` webhooks for configured branch patterns (`[skip ci]`, branch-deletion, and stale-push filtering).
+2. **Default Single-Flight Dispatch & Coalescing**: Strictly 1 active build and at most 1 pending coalesced candidate per `(workflow, branch)`, with pre-dispatch policy re-evaluation and lease-protected SQLite `dispatch_jobs`.
+3. **Persistent Circuit Breakers**: Per-`(workflow, branch)` `CLOSED`/`OPEN`/`HALF_OPEN` state machine stored in embedded SQLite WAL across restarts, with dual thresholds and 6-way outcome handling.
+4. **Failure Fingerprinting**: Ephemeral in-memory normalization of failed `/actions` + 64 KiB `/log` tail with secret redaction and structural fallback.
+5. **Estimated Usage Protection**: Daily/monthly UTC budgets using conservative `max_build_duration` reservations, separating raw compute utilization from estimated billable usage.
+6. **Pluggable Mock/Live Build Provider & Ordered Statuses**: Default zero-cost `MockBuildProvider` + local webhook simulator, optional safety-gated `CodemagicHTTPProvider`, and monotonically sequenced (`status_seq`) GitHub Commit Statuses.
+7. **Basic Operator Controls, Dry-Run & Metrics**: Internal RBAC Admin API (`viewer`/`operator`), `observe_only` and `shadow_dispatch` dry-run modes, structured `log/slog` + `audit_events`, `/healthz`, `/readyz`, and plain-text `/metrics`.
 
-### 6.2 Out of Scope (Non-Goals)
-- **Executing Builds or Cloning Repositories**: BuildGuard is strictly a control-plane admission proxy; it never checks out user source code or executes build commands.
-- **Exact Financial Invoicing**: Because Codemagic's API does not expose exact per-build billed dollars (**[VERIFIED FACT]**), BuildGuard enforces conservative estimated minute/cost budgets rather than generating billing-grade financial statements.
-- **Artifact Hosting, Signing, or Store Deployment**: Handled natively by Codemagic after admission.
-- **Direct Execution of Untrusted External Fork PRs**: Outside Codemagic's branch/tag-only `POST /api/v3/apps/{app_id}/builds` API contract (**[VERIFIED FACT]**) and intentionally excluded to protect CI secrets and paid compute from untrusted public forks.
+### 6.2 Post-MVP Roadmap (Deferred)
+- Multi-replica PostgreSQL storage adapter implementing `internal/store.Repository`.
+- `pull_request` and tag-release triggers, mid-build `cancel_superseded` preemption, and branch-priority budget percentage carving.
+- Optional `POST /webhooks/codemagic` `publishing.scripts` fast-path wakeup endpoint and background account-drift reconcilers.
+- Cross-branch workflow-wide systemic failure correlation, GitHub App + Checks API (`/check-runs`), GitLab/Bitbucket adapters, and Web UI / CLI tooling.
+
+### 6.3 Strict Non-Goals
+- Cloning source code or executing build steps inside BuildGuard.
+- Providing legally/financially exact invoice caps or replacing Codemagic billing dashboards.
+- Building untrusted external fork branches.
+
+*(For formal requirements, testable pass/fail criteria, and benchmark methodology, see [`requirements.md`](./requirements.md), [`acceptance-criteria.md`](./acceptance-criteria.md), and [`demo-strategy.md`](./demo-strategy.md).)*
